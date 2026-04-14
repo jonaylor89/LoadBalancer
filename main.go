@@ -20,12 +20,36 @@ const (
 	Retry
 )
 
+const maxAttempts = 3
+
+type BackendState int
+
+const (
+	BackendUp BackendState = iota
+	BackendHalfOpen
+	BackendDown
+)
+
+func (s BackendState) String() string {
+	switch s {
+	case BackendUp:
+		return "up"
+	case BackendHalfOpen:
+		return "halfopen"
+	case BackendDown:
+		return "down"
+	default:
+		return "unknown"
+	}
+}
+
 var serverPool ServerPool
 
 // Backend : a backend service
 type Backend struct {
 	URL          *url.URL
-	Alive        bool
+	state        BackendState
+	recovering   bool
 	mux          sync.RWMutex
 	ReverseProxy *httputil.ReverseProxy
 }
@@ -36,20 +60,59 @@ type ServerPool struct {
 	current  uint64
 }
 
-// SetAlive : set backend to alive
-func (b *Backend) SetAlive(alive bool) {
+// SetState sets the backend routing state.
+func (b *Backend) SetState(state BackendState) {
 	b.mux.Lock()
-	b.Alive = alive
+	b.state = state
+	if state == BackendUp {
+		b.recovering = false
+	}
 	b.mux.Unlock()
 }
 
-// IsAlive : returns true when backend is alive
-func (b *Backend) IsAlive() (alive bool) {
+// State returns the current backend state.
+func (b *Backend) State() BackendState {
 	b.mux.RLock()
-	alive = b.Alive
+	state := b.state
 	b.mux.RUnlock()
 
-	return
+	return state
+}
+
+// CanRoute returns true when this backend can receive traffic.
+func (b *Backend) CanRoute() bool {
+	return b.State() == BackendUp
+}
+
+// StartRecovery moves the backend into half-open recovery if none is running.
+func (b *Backend) StartRecovery() bool {
+	b.mux.Lock()
+	defer b.mux.Unlock()
+
+	if b.recovering {
+		return false
+	}
+
+	b.state = BackendHalfOpen
+	b.recovering = true
+	return true
+}
+
+// FinishRecovery records the final state of a recovery attempt.
+func (b *Backend) FinishRecovery(state BackendState) {
+	b.mux.Lock()
+	b.state = state
+	b.recovering = false
+	b.mux.Unlock()
+}
+
+// IsRecovering returns true when a recovery attempt is running.
+func (b *Backend) IsRecovering() bool {
+	b.mux.RLock()
+	recovering := b.recovering
+	b.mux.RUnlock()
+
+	return recovering
 }
 
 // AddBackend to the server pool
@@ -57,29 +120,51 @@ func (s *ServerPool) AddBackend(backend *Backend) {
 	s.backends = append(s.backends, backend)
 }
 
-// MarkBackendStatus : checks a status of a backend
+// MarkBackendStatus updates the backend state and starts recovery when needed.
 func (s *ServerPool) MarkBackendStatus(backendUrl *url.URL, alive bool) {
 	for _, b := range s.backends {
 		if b.URL.String() == backendUrl.String() {
-			b.SetAlive(alive)
+			if alive {
+				b.SetState(BackendUp)
+			} else if b.StartRecovery() {
+				go exponentialBackoff(b)
+			}
 			break
 		}
+	}
+}
+
+func exponentialBackoff(b *Backend) {
+	for i := 0; i < maxAttempts; i++ {
+		time.Sleep(time.Duration(1<<uint(i)) * time.Second)
+		if !b.IsRecovering() {
+			return
+		}
+
+		alive := isBackendAlive(b.URL)
+		if alive {
+			b.FinishRecovery(BackendUp)
+			return
+		}
+	}
+
+	if b.IsRecovering() {
+		b.FinishRecovery(BackendDown)
 	}
 }
 
 // HealthCheck pings the backends and updates the status
 func (s *ServerPool) HealthCheck() {
 	for _, b := range s.backends {
-
-		status := "up"
 		alive := isBackendAlive(b.URL)
-		b.SetAlive(alive)
 
-		if !alive {
-			status = "down"
+		if alive {
+			b.SetState(BackendUp)
+		} else if b.StartRecovery() {
+			go exponentialBackoff(b)
 		}
 
-		log.Printf("%s [%s]\n", b.URL, status)
+		log.Printf("%s [%s]\n", b.URL, b.State())
 	}
 }
 
@@ -97,12 +182,11 @@ func (s *ServerPool) GetNextPeer() *Backend {
 	for i := next; i < l; i++ {
 		idx := i % len(s.backends) // take an index by modding with length
 
-		// if we have an alive backend, use it and store if its not the original one
-		if s.backends[idx].IsAlive() {
+		// if we have a routeable backend, use it and store if its not the original one
+		if s.backends[idx].CanRoute() {
 			atomic.StoreUint64(&s.current, uint64(idx))
+			return s.backends[idx]
 		}
-
-		return s.backends[idx]
 	}
 
 	return nil
@@ -145,7 +229,7 @@ func healthCheck() {
 	for {
 		select {
 		case <-t.C:
-			log.Println("Starting health checl...")
+			log.Println("Starting health check...")
 			serverPool.HealthCheck()
 			log.Println("Health check completed")
 		}
@@ -156,7 +240,7 @@ func healthCheck() {
 func lb(w http.ResponseWriter, r *http.Request) {
 
 	attempts := GetAttemptsFromContext(r)
-	if attempts > 3 {
+	if attempts >= maxAttempts {
 		log.Printf("%s(%s) Max attempts reached, terminating\n", r.RemoteAddr, r.URL.Path)
 		http.Error(w, "Service not available", http.StatusServiceUnavailable)
 		return
@@ -196,19 +280,19 @@ func main() {
 		proxy.ErrorHandler = func(writer http.ResponseWriter, request *http.Request, e error) {
 			log.Printf("[%s] %s\n", serverUrl.Host, e.Error())
 			retries := GetRetryFromContext(request)
-			if retries < 3 {
+			if retries < maxAttempts {
 				select {
 				case <-time.After(10 * time.Millisecond):
 					ctx := context.WithValue(request.Context(), Retry, retries+1)
 					proxy.ServeHTTP(writer, request.WithContext(ctx))
 				}
-	
+
 				return
 			}
-	
+
 			// after 3 retires, mark this backend as down
 			serverPool.MarkBackendStatus(serverUrl, false)
-	
+
 			// if the same request routing for few attempts with different backends, increase the count
 			attempts := GetAttemptsFromContext(request)
 			log.Printf("%s(%s) Attempting retry %d\n", request.RemoteAddr, request.URL.Path, attempts)
@@ -217,8 +301,8 @@ func main() {
 		}
 
 		serverPool.AddBackend(&Backend{
-			URL: serverUrl,
-			Alive: true,
+			URL:          serverUrl,
+			state:        BackendUp,
 			ReverseProxy: proxy,
 		})
 		log.Printf("Configured server: %s\n", serverUrl)
@@ -229,8 +313,6 @@ func main() {
 		Addr:    fmt.Sprintf(":%d", port),
 		Handler: http.HandlerFunc(lb),
 	}
-
-
 
 	go healthCheck()
 
